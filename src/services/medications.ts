@@ -35,21 +35,22 @@ const RESULT_LIMIT = 20;
 const FETCH_LIMIT = 40;
 
 /**
- * Escapa caracteres especiales de filtros PostgREST en el termino de busqueda
- * del usuario. Sin esto, caracteres como `,`, `(`, `*`, `%`, `_`, `&`, `|`, etc.
- * romperian la consulta o introducirian comportamientos no deseados.
+ * Prepara el término del usuario para un filtro `.or()` de PostgREST.
  *
- * PostgREST interpreta `\` como escape dentro de un valor de filtro.
+ * PostgREST no reconoce `\` como escape fuera de comillas: una coma o un
+ * paréntesis en el término rompía el filtro. Por eso:
+ *   1. se quitan los comodines de LIKE/PostgREST (`%`, `_`, `*`) y los
+ *      caracteres reservados (`,`, `(`, `)`, `"`, `\`) — no aportan a buscar
+ *      un medicamento por nombre;
+ *   2. el valor va entre comillas dobles, lo que admite espacios, puntos, etc.
  */
-function escapePostgrestValue(value: string): string {
-  return value.replace(/[(),.:;*|&"'\\%_~=<>\s]/g, (ch) => `\\${ch}`);
+function sanitizeSearchTerm(value: string): string {
+  return value.replace(/[%_*,()"\\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function buildSearchFilter(escaped: string): string {
-  const contains = `*${escaped}*`;
-  const prefix = `${escaped}*`;
+function buildSearchFilter(term: string): string {
+  const contains = `"*${term}*"`;
   return [
-    `name.ilike.${prefix}`,
     `name.ilike.${contains}`,
     `barcode.ilike.${contains}`,
     `description.ilike.${contains}`,
@@ -96,8 +97,11 @@ export async function searchMedications(query: string): Promise<MedicationResult
     );
   }
 
-  const escaped = escapePostgrestValue(trimmed);
-  const filter = buildSearchFilter(escaped);
+  const term = sanitizeSearchTerm(trimmed);
+  if (term.length < MIN_QUERY_LENGTH) {
+    return [];
+  }
+  const filter = buildSearchFilter(term);
 
   const { data, error } = await supabase
     .from('medications')

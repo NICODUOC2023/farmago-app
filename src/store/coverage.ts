@@ -6,25 +6,23 @@ export type CoverageMapTarget = {
   medication: PharmacyCoverageMedication | null;
 };
 
+export type CoverageMedication = { id: string; name: string };
+
 type CoverageState = {
-  medicationNames: string[];
-  latitude: number | null;
-  longitude: number | null;
+  /** Medicamentos de la receta ya resueltos contra el catálogo. */
+  medications: CoverageMedication[];
   mapTarget: CoverageMapTarget | null;
-  setCoverageInput: (input: { medicationNames: string[]; latitude: number; longitude: number }) => void;
+  setCoverageInput: (medications: CoverageMedication[]) => void;
   setMapTarget: (target: CoverageMapTarget) => void;
   clearMapTarget: () => void;
   clear: () => void;
 };
 
 export const useCoverage = create<CoverageState>((set) => ({
-  medicationNames: [],
-  latitude: null,
-  longitude: null,
+  medications: [],
   mapTarget: null,
-  setCoverageInput: (input) =>
-    set({ medicationNames: input.medicationNames, latitude: input.latitude, longitude: input.longitude }),
+  setCoverageInput: (medications) => set({ medications }),
   setMapTarget: (target) => set({ mapTarget: target }),
   clearMapTarget: () => set({ mapTarget: null }),
-  clear: () => set({ medicationNames: [], latitude: null, longitude: null, mapTarget: null }),
+  clear: () => set({ medications: [], mapTarget: null }),
 }));

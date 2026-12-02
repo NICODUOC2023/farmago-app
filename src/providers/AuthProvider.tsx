@@ -9,8 +9,9 @@ import {
 } from 'react';
 
 import { isSupabaseConfigured } from '@/constants/env';
-import { clearRecentSearches } from '@/services/recentSearches';
 import { getSupabase } from '@/lib/supabase';
+import { resetUserScopedState } from '@/store/resetUserState';
+import { useTreatments } from '@/store/treatments';
 import {
   resetPassword,
   signIn,
@@ -60,8 +61,10 @@ export function AuthProvider({ children }: PropsWithChildren) {
         if (mounted) setIsLoading(false);
       });
 
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: subscription } = supabase.auth.onAuthStateChange((event, nextSession) => {
       setSession(nextSession);
+      // Cubre también la expiración/revocación de sesión, no solo el botón.
+      if (event === 'SIGNED_OUT') void resetUserScopedState();
     });
 
     return () => {
@@ -69,6 +72,24 @@ export function AuthProvider({ children }: PropsWithChildren) {
       subscription.subscription.unsubscribe();
     };
   }, []);
+
+  // Si entra un usuario distinto al dueño de los datos guardados en este
+  // dispositivo, se descartan antes de mostrar nada (datos de salud).
+  const userId = session?.user?.id ?? null;
+  useEffect(() => {
+    if (!userId) return;
+    const claim = () => {
+      const { ownerId } = useTreatments.getState();
+      if (ownerId !== userId) {
+        void resetUserScopedState().then(() => useTreatments.getState().setOwner(userId));
+      }
+    };
+    if (useTreatments.persist.hasHydrated()) {
+      claim();
+      return;
+    }
+    return useTreatments.persist.onFinishHydration(claim);
+  }, [userId]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -79,9 +100,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
       signIn,
       signUp,
       signOut: async () => {
-    await signOut();
-    await clearRecentSearches();
-  },
+        try {
+          await signOut();
+        } finally {
+          // Aunque falle la llamada remota (sin red), no dejamos datos locales.
+          await resetUserScopedState();
+        }
+      },
       resetPassword,
     }),
     [session, isLoading],

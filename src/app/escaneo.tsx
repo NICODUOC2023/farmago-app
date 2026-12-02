@@ -23,6 +23,7 @@ import { grantConsent, hasConsent } from '@/services/consents';
 import { analyzePrescriptionImage, AnalyzedPrescription, AnalyzedMedicine } from '@/services/gemini';
 import { searchMedications, type MedicationResult } from '@/services/medications';
 import { useSelectedMedication } from '@/store/selectedMedication';
+import { useCoverage } from '@/store/coverage';
 import { usePaywall } from '@/store/paywall';
 
 type Phase = 'pick' | 'preview' | 'loading' | 'done';
@@ -84,6 +85,7 @@ export default function ScanScreen() {
   const openPaywall = usePaywall((s) => s.openPaywall);
   const paywallRequested = useRef(false);
   const setSelectedMedication = useSelectedMedication((s) => s.setMedication);
+  const setCoverageInput = useCoverage((s) => s.setCoverageInput);
 
   const [phase, setPhase] = useState<Phase>('pick');
   const [image, setImage] = useState<ImageAsset | null>(null);
@@ -161,17 +163,32 @@ export default function ScanScreen() {
       const parsed = await analyzePrescriptionImage({ base64: image.base64, mimeType: image.mimeType });
 
       // Si es una caja/código de barras, buscar el medicamento y mostrar farmacias.
-      if (parsed.tipo === 'caja' || parsed.codigo_barras) {
-        const term = parsed.codigo_barras || parsed.medicamentos[0]?.nombre || '';
-        try {
-          const meds = await searchMedications(term);
-          if (meds.length > 0) {
-            setSelectedMedication(meds[0]);
+      if (parsed.tipo === 'caja') {
+        const terms = [parsed.codigo_barras, parsed.medicamentos[0]?.codigo_barras, parsed.medicamentos[0]?.nombre]
+          .map((t) => t?.trim() ?? '')
+          .filter((t) => t.length >= 2);
+        let found: MedicationResult | null = null;
+        for (const term of terms) {
+          try {
+            const meds = await searchMedications(term);
+            if (meds.length > 0) {
+              found = meds[0];
+              break;
+            }
+          } catch {
+            // Probamos con el siguiente término.
           }
-        } catch {
-          // ignore
         }
-        router.replace('/');
+        if (found) {
+          setSelectedMedication(found);
+          router.replace('/');
+          return;
+        }
+        setPhase('preview');
+        Alert.alert(
+          'No encontramos el medicamento',
+          'Reconocimos un envase, pero no está en nuestro catálogo. Prueba buscándolo por nombre en el mapa.',
+        );
         return;
       }
 
@@ -188,9 +205,39 @@ export default function ScanScreen() {
     }
   };
 
+  const medsToSave = () => (result ? (editedMeds.length ? editedMeds : result.medicamentos) : []);
+
+  // medication_id ya resuelto contra el catálogo (null si el usuario editó el nombre).
+  const catalogIdsToSave = () =>
+    medsToSave().map((_, i) => {
+      const match = catalogMatches[i];
+      return match?.status === 'found' ? match.medication.id : null;
+    });
+
+  const persistTreatment = async () => {
+    if (!result) return;
+    const outcome = await addFromScan({
+      medicamentos: medsToSave(),
+      medicationIds: catalogIdsToSave(),
+      notas: result.notas,
+      medico: result.medico,
+      institucion: result.institucion,
+    });
+    const goToTreatments = () => router.replace('/recetas/tratamiento');
+    if (outcome.status === 'synced') {
+      Alert.alert('Guardado', 'Tu tratamiento se guardó correctamente.', [{ text: 'OK', onPress: goToTreatments }]);
+    } else {
+      Alert.alert(
+        'Guardado solo en este dispositivo',
+        `No pudimos guardarlo en tu cuenta (${outcome.error}). Lo verás en Tratamientos, pero no tendrá recordatorios ni se respaldará.`,
+        [{ text: 'OK', onPress: goToTreatments }],
+      );
+    }
+  };
+
   const saveToTreatments = async () => {
     if (!result || savingTreatment) return;
-    const meds = editedMeds.length ? editedMeds : result.medicamentos;
+    const meds = medsToSave();
     if (meds.length === 0) {
       Alert.alert('No se detectaron medicamentos', 'Prueba con una foto más clara o escanea otra receta.');
       return;
@@ -206,15 +253,7 @@ export default function ScanScreen() {
     }
     setSavingTreatment(true);
     try {
-      await addFromScan({
-        medicamentos: meds,
-        notas: result.notas,
-        medico: result.medico,
-        institucion: result.institucion,
-      });
-      Alert.alert('Guardado', 'Tu tratamiento se guardó correctamente.', [
-        { text: 'OK', onPress: () => router.replace('/recetas/tratamiento') },
-      ]);
+      await persistTreatment();
     } finally {
       setSavingTreatment(false);
     }
@@ -230,19 +269,9 @@ export default function ScanScreen() {
     try {
       await grantConsent('health_data_processing');
       setShowHealthConsent(false);
-      if (!result) return;
-      const meds = editedMeds.length ? editedMeds : result.medicamentos;
-      await addFromScan({
-        medicamentos: meds,
-        notas: result.notas,
-        medico: result.medico,
-        institucion: result.institucion,
-      });
-      Alert.alert('Guardado', 'Tu tratamiento se guardó correctamente.', [
-        { text: 'OK', onPress: () => router.replace('/recetas/tratamiento') },
-      ]);
+      await persistTreatment();
     } catch {
-      Alert.alert('No se pudo guardar', 'Intenta guardar el tratamiento nuevamente.');
+      Alert.alert('No se pudo guardar', 'No pudimos registrar tu autorización. Intenta guardar el tratamiento nuevamente.');
     } finally {
       setSavingTreatment(false);
     }
@@ -262,6 +291,7 @@ export default function ScanScreen() {
       if (action) await action();
     } catch {
       setShowPrescriptionConsent(false);
+      Alert.alert('No se pudo registrar tu autorización', 'Revisa tu conexión e intenta de nuevo.');
     }
   };
 
@@ -317,6 +347,10 @@ export default function ScanScreen() {
           saving={savingTreatment}
           onSave={requestSaveToTreatments}
           onSearchMedication={searchMedicationOnMap}
+          onSearchCoverage={(medications) => {
+            setCoverageInput(medications.map((m) => ({ id: m.id, name: m.name })));
+            router.push('/cobertura');
+          }}
           onNewScan={() => {
             setImage(null);
             setResult(null);
@@ -437,6 +471,7 @@ function DoneStep({
   saving,
   onSave,
   onSearchMedication,
+  onSearchCoverage,
   onNewScan,
 }: {
   result: AnalyzedPrescription | null;
@@ -447,9 +482,15 @@ function DoneStep({
   saving: boolean;
   onSave: () => void;
   onSearchMedication: (medication: MedicationResult) => void;
+  onSearchCoverage: (medications: MedicationResult[]) => void;
   onNewScan: () => void;
 }) {
   if (!result) return null;
+
+  const foundMedications = catalogMatches
+    .map((match) => (match?.status === 'found' ? match.medication : null))
+    .filter((m): m is MedicationResult => m !== null)
+    .filter((m, i, all) => all.findIndex((x) => x.id === m.id) === i);
 
   const hasRecognizedMedication = editedMeds.some((med) => med.nombre.trim());
 
@@ -488,7 +529,7 @@ function DoneStep({
         {editedMeds.map((med, index) => {
           const catalogMatch = catalogMatches[index] ?? null;
           return (
-          <View key={`${med.nombre}-${index}`} className="rounded-3xl bg-surface px-4 py-3.5">
+          <View key={index} className="rounded-3xl bg-surface px-4 py-3.5">
             <View className="flex-row items-center">
               <View className="h-10 w-10 items-center justify-center rounded-full" style={{ backgroundColor: colors.primarySoft }}>
                 <Pill size={18} color={colors.primary} strokeWidth={2.2} />
@@ -573,6 +614,19 @@ function DoneStep({
       )}
 
       <View className="h-2" />
+
+      {foundMedications.length >= 2 ? (
+        <Pressable
+          onPress={() => onSearchCoverage(foundMedications)}
+          accessibilityRole="button"
+          className="h-14 flex-row items-center justify-center rounded-full bg-surface active:opacity-90"
+          style={{ borderWidth: 1, borderColor: colors.primary }}>
+          <MapPin size={20} color={colors.primary} strokeWidth={2.2} />
+          <Text className="ml-2 font-plus-bold" style={{ color: colors.primary }}>
+            Buscar farmacias con toda la receta
+          </Text>
+        </Pressable>
+      ) : null}
 
       {hasRecognizedMedication ? (
         <>

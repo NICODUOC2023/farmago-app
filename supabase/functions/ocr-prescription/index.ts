@@ -4,12 +4,24 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY") ?? "";
 const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") ?? "gemini-3.1-flash-lite";
 
-const PROMPT = `Analiza esta foto de una receta o indicación médica.
+// ~6 MB de base64 (~4.5 MB de imagen). La app envía JPEG con quality 0.5.
+const MAX_BASE64_LENGTH = 6_000_000;
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]);
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const PROMPT = `Analiza esta foto. Puede ser una receta/indicación médica o la caja de un medicamento.
 
 Devuelve SOLO JSON con esta forma (sin markdown):
 {
+  "tipo": "receta",
+  "codigo_barras": "",
   "medicamentos": [
-    { "nombre": "", "principio_activo": "", "concentracion": "", "presentacion": "", "dosis": "", "frecuencia": "", "duracion": "", "cantidad": "" }
+    { "nombre": "", "principio_activo": "", "concentracion": "", "presentacion": "", "dosis": "", "frecuencia": "", "duracion": "", "cantidad": "", "codigo_barras": "" }
   ],
   "notas": "",
   "medico": null,
@@ -17,6 +29,8 @@ Devuelve SOLO JSON con esta forma (sin markdown):
 }
 
 Reglas:
+- "tipo": "receta" si es una receta o indicación médica, "caja" si es el envase de un medicamento, "desconocido" en otro caso.
+- "codigo_barras": dígitos del código de barras (EAN) si se ve en la imagen; si no, string vacío.
 - "medicamentos" siempre es un arreglo; si no hay ninguno, arreglo vacío.
 - Cuando un campo no aparezca usa string vacío o null según el tipo.
 - Escribe todo en español, manteniendo el nombre comercial exacto del medicamento.
@@ -25,11 +39,14 @@ Reglas:
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
   });
 }
 
 serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: CORS_HEADERS });
+  }
   if (req.method !== "POST") {
     return jsonResponse({ error: "method_not_allowed" }, 405);
   }
@@ -42,18 +59,20 @@ serve(async (req: Request) => {
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
   const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-  if (supabaseUrl && supabaseAnonKey) {
-    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-    });
-    const { data, error } = await supabase.auth.getUser(token);
-    if (error || !data?.user) {
-      return jsonResponse({ error: "unauthorized" }, 401);
-    }
-    const { data: consent, error: cErr } = await supabase.rpc('has_active_consent', { p_type: 'prescription_processing' });
-    if (cErr || consent !== true) {
-      return jsonResponse({ error: "consent_required" }, 403);
-    }
+  // Fail closed: sin configuración no se puede validar al usuario ni su consentimiento.
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return jsonResponse({ error: "server_not_configured" }, 500);
+  }
+  const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+  });
+  const { data, error } = await supabase.auth.getUser(token);
+  if (error || !data?.user) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  const { data: consent, error: cErr } = await supabase.rpc('has_active_consent', { p_type: 'prescription_processing' });
+  if (cErr || consent !== true) {
+    return jsonResponse({ error: "consent_required" }, 403);
   }
 
   if (!GEMINI_API_KEY) {
@@ -70,6 +89,12 @@ serve(async (req: Request) => {
   const { imageBase64, mimeType } = payload;
   if (!imageBase64 || !mimeType) {
     return jsonResponse({ error: "missing_image" }, 400);
+  }
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    return jsonResponse({ error: "unsupported_image_type" }, 400);
+  }
+  if (imageBase64.length > MAX_BASE64_LENGTH) {
+    return jsonResponse({ error: "image_too_large" }, 413);
   }
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;

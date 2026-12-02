@@ -15,6 +15,11 @@
  *
  * Lee sucursales, bodegas y productos (paginados) desde la API de Lioren usando el
  * token configurado como Edge Function Secret.
+ *
+ * Autorización: la anon key es pública (va dentro de la app), así que un JWT
+ * válido NO basta. Se exige una de estas credenciales:
+ *   - Header `x-sync-secret: <SYNC_SECRET>` (secret de la función), o
+ *   - `Authorization: Bearer <SUPABASE_SERVICE_ROLE_KEY>`.
  */
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
@@ -513,7 +518,28 @@ async function runVerify(): Promise<Response> {
   return jsonResponse(result, 200);
 }
 
+function timingSafeEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function isAuthorizedCaller(req: Request): boolean {
+  const syncSecret = Deno.env.get("SYNC_SECRET") ?? "";
+  const providedSecret = req.headers.get("x-sync-secret") ?? "";
+  if (syncSecret && timingSafeEqual(providedSecret, syncSecret)) return true;
+
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  return timingSafeEqual(bearer, SUPABASE_SERVICE_KEY);
+}
+
 serve(async (req: Request) => {
+  if (!isAuthorizedCaller(req)) {
+    return jsonResponse({ ok: false, error: "forbidden" }, 403);
+  }
+
   const url = new URL(req.url);
   const liveParam = url.searchParams.get("live");
   const isLive = liveParam === "true" || liveParam === "1";

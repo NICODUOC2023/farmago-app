@@ -16,6 +16,7 @@ type PaywallState = {
   openPaywall: (feature: PaywallFeature, callbacks?: PaywallCallbacks) => void;
   dismissPaywall: () => void;
   activatePro: () => void;
+  reset: () => void;
 };
 
 export const usePaywall = create<PaywallState>((set, get) => ({
@@ -45,4 +46,5 @@ export const usePaywall = create<PaywallState>((set, get) => ({
     set({ isPro: true, isVisible: false, onUnlock: undefined, onDismiss: undefined });
     onUnlock?.();
   },
+  reset: () => set({ isPro: false, isVisible: false, onUnlock: undefined, onDismiss: undefined }),
 }));

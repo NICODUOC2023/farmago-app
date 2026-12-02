@@ -88,6 +88,32 @@ function mockResult(): AnalyzedPrescription {
   };
 }
 
+const OCR_ERROR_MESSAGES: Record<string, string> = {
+  consent_required: 'Debes aceptar el procesamiento de la receta antes de escanearla.',
+  unauthorized: 'Tu sesión expiró. Inicia sesión nuevamente.',
+  image_too_large: 'La imagen es demasiado grande. Prueba con una foto de menor resolución.',
+  unsupported_image_type: 'Formato de imagen no soportado. Usa JPG o PNG.',
+  missing_image: 'No se recibió la imagen. Intenta de nuevo.',
+  gemini_not_configured: 'El escáner no está disponible en este momento.',
+  server_not_configured: 'El escáner no está disponible en este momento.',
+  invalid_model_json: 'No pudimos leer la receta. Prueba con una foto más nítida.',
+  empty_response: 'No pudimos leer la receta. Prueba con una foto más nítida.',
+};
+
+async function describeInvokeError(error: unknown): Promise<string> {
+  // FunctionsHttpError trae la Response original en `context`.
+  const context = (error as { context?: { json?: () => Promise<unknown> } } | null)?.context;
+  if (context && typeof context.json === 'function') {
+    try {
+      const body = (await context.json()) as { error?: string } | null;
+      if (body?.error && OCR_ERROR_MESSAGES[body.error]) return OCR_ERROR_MESSAGES[body.error];
+    } catch {
+      // Respuesta sin JSON: usamos el mensaje genérico.
+    }
+  }
+  return 'No se pudo analizar la receta. Revisa tu conexión e intenta de nuevo.';
+}
+
 // La clave de Gemini NO se expone en el cliente. El OCR se realiza en la
 // Edge Function `ocr-prescription`, que usa GEMINI_API_KEY como secret.
 export async function analyzePrescriptionImage(input: {
@@ -112,7 +138,7 @@ export async function analyzePrescriptionImage(input: {
   });
 
   if (error) {
-    throw new Error(error.message || 'No se pudo analizar la receta.');
+    throw new Error(await describeInvokeError(error));
   }
 
   const payload = (data ?? {}) as { result?: unknown; isDemo?: boolean };

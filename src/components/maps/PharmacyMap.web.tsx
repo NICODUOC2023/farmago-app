@@ -7,6 +7,8 @@ import { colors } from '@/constants/colors';
 
 type Props = {
   userLocation?: { latitude: number; longitude: number };
+  showUserLocation?: boolean;
+  showStockFreshness?: boolean;
   pharmacies?: unknown[];
   selectedId?: string | null;
   onSelectPharmacy?: (id: string) => void;

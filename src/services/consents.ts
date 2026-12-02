@@ -8,11 +8,25 @@ export type ConsentType =
   | 'marketing'
   | 'geolocation_processing';
 
+/**
+ * Devuelve false ante errores de red. Úsalo solo donde volver a pedir el
+ * consentimiento es inocuo (grant_consent es idempotente). Para decidir si
+ * bloquear la app usa `checkConsent`, que distingue "no aceptado" de "error".
+ */
 export async function hasConsent(type: ConsentType): Promise<boolean> {
+  try {
+    return await checkConsent(type);
+  } catch {
+    return false;
+  }
+}
+
+/** Como `hasConsent`, pero lanza si no se pudo consultar. */
+export async function checkConsent(type: ConsentType): Promise<boolean> {
   if (!isSupabaseConfigured) return true;
   const supabase = getSupabase();
   const { data, error } = await (supabase as any).rpc('has_active_consent', { p_type: type });
-  if (error) return false;
+  if (error) throw new Error(error.message);
   return data === true;
 }
 

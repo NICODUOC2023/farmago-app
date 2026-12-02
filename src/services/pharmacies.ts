@@ -217,19 +217,45 @@ export function formatHours(opening: string | null, closing: string | null): str
   return `${opening.slice(0, 5)} - ${closing.slice(0, 5)}`;
 }
 
+// Minutos desde medianoche en la hora de Chile continental, independiente de
+// la zona horaria configurada en el teléfono.
+function santiagoMinutesNow(): number {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Santiago',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value);
+    if (Number.isFinite(hour) && Number.isFinite(minute)) return hour * 60 + minute;
+  } catch {
+    // Motor sin datos de zonas horarias: usamos la hora local.
+  }
+  return now.getHours() * 60 + now.getMinutes();
+}
+
+/**
+ * Indica si la farmacia está abierta ahora según su horario diario.
+ * Limitación: la tabla `pharmacies` guarda un único horario para todos los
+ * días (no distingue fines de semana ni festivos).
+ */
 export function isOpenNow(opening: string | null, closing: string | null): boolean | null {
   if (!opening || !closing) return null;
-  const now = new Date();
   const [oh, om] = opening.split(':').map(Number);
   const [ch, cm] = closing.split(':').map(Number);
-  const mins = now.getHours() * 60 + now.getMinutes();
+  if (![oh, om, ch, cm].every(Number.isFinite)) return null;
+  const mins = santiagoMinutesNow();
   const openMins = oh * 60 + om;
   const closeMins = ch * 60 + cm;
+  if (closeMins === openMins) return true; // 24 horas
   if (closeMins < openMins) {
     // cruza medianoche
-    return mins >= openMins || mins <= closeMins;
+    return mins >= openMins || mins < closeMins;
   }
-  return mins >= openMins && mins <= closeMins;
+  return mins >= openMins && mins < closeMins;
 }
 
 /**

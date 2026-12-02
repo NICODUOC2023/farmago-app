@@ -1,4 +1,5 @@
 import * as Location from 'expo-location';
+import { Platform } from 'react-native';
 
 /**
  * Acceso a la ubicación del dispositivo.
@@ -28,7 +29,9 @@ export class LocationError extends Error {
   }
 }
 
-const POSITION_TIMEOUT_MS = 12_000;
+const POSITION_TIMEOUT_MS = 20_000;
+const LAST_KNOWN_MAX_AGE_MS = 60_000;
+const LAST_KNOWN_REQUIRED_ACCURACY_M = 200;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -68,7 +71,9 @@ export async function requestForegroundPermission(): Promise<boolean> {
  * Lanza `LocationError` con un código estable para que la UI pueda mostrar el
  * mensaje adecuado (permiso denegado, GPS apagado, timeout, etc.).
  */
-export async function getCurrentCoordinates(): Promise<Coordinates> {
+export async function getCurrentCoordinates(
+  { enableLocationServices = false }: { enableLocationServices?: boolean } = {},
+): Promise<Coordinates> {
   const granted = await requestForegroundPermission();
   if (!granted) {
     throw new LocationError(
@@ -77,12 +82,31 @@ export async function getCurrentCoordinates(): Promise<Coordinates> {
     );
   }
 
-  const servicesEnabled = await Location.hasServicesEnabledAsync();
+  let servicesEnabled = await Location.hasServicesEnabledAsync();
+  if (!servicesEnabled && enableLocationServices && Platform.OS === 'android') {
+    try {
+      await Location.enableNetworkProviderAsync();
+    } catch {
+      // Si el usuario rechaza el diálogo, se ofrece el selector de comuna.
+    }
+    servicesEnabled = await Location.hasServicesEnabledAsync();
+  }
+
   if (!servicesEnabled) {
     throw new LocationError(
       'services_disabled',
       'Los servicios de ubicación están desactivados en tu dispositivo.',
     );
+  }
+
+  let lastKnownPosition: Location.LocationObject | null = null;
+  try {
+    lastKnownPosition = await Location.getLastKnownPositionAsync({
+      maxAge: LAST_KNOWN_MAX_AGE_MS,
+      requiredAccuracy: LAST_KNOWN_REQUIRED_ACCURACY_M,
+    });
+  } catch {
+    // La ubicación en caché es solo un respaldo; continuamos con una lectura nueva.
   }
 
   try {
@@ -96,6 +120,16 @@ export async function getCurrentCoordinates(): Promise<Coordinates> {
       longitude: position.coords.longitude,
     };
   } catch (error) {
+    if (
+      lastKnownPosition &&
+      Date.now() - lastKnownPosition.timestamp <= LAST_KNOWN_MAX_AGE_MS
+    ) {
+      return {
+        latitude: lastKnownPosition.coords.latitude,
+        longitude: lastKnownPosition.coords.longitude,
+      };
+    }
+
     if (error instanceof LocationError) {
       throw error;
     }

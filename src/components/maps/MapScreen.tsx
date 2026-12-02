@@ -25,12 +25,14 @@ import { grantConsent, hasConsent } from '@/services/consents';
 import { useSelectedMedication } from '@/store/selectedMedication';
 import { useCoverage } from '@/store/coverage';
 import { useSearchQuery } from '@/store/searchQuery';
+import { formatLastSynced, isStockFresh } from '@/constants/stock';
 import { getCurrentCoordinates, LocationError, type Coordinates } from '@/services/location';
 import {
   findNearbyPharmacies,
   formatDistance,
   formatHours,
   isOpenNow,
+  DEFAULT_RADIUS_M,
   PharmacySearchError,
   type NearbyPharmacy,
 } from '@/services/pharmacies';
@@ -63,21 +65,30 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
   const [userLocation, setUserLocation] = useState<Coordinates | null>(null);
   const [pharmacies, setPharmacies] = useState<NearbyPharmacy[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const processedScanRef = useRef<string | null>(null);
+  // Cada búsqueda incrementa este contador; una respuesta solo se aplica si
+  // sigue siendo la última (evita que una búsqueda lenta pise a una nueva).
+  const searchIdRef = useRef(0);
   const [status, setStatus] = useState<SearchStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [canOpenSettings, setCanOpenSettings] = useState(false);
   const [selectedMedication, setSelectedMedication] = useState<MedicationResult | null>(null);
-  const [radiusM, setRadiusM] = useState<number>(100_000);
+  const [radiusM, setRadiusM] = useState<number>(DEFAULT_RADIUS_M);
+  // Radio usado en la última búsqueda (puede ser el ampliado, que no se persiste).
+  const [searchedRadiusM, setSearchedRadiusM] = useState<number>(DEFAULT_RADIUS_M);
   const [locationSource, setLocationSource] = useState<'gps' | 'commune'>('gps');
   const [showLocationPicker, setShowLocationPicker] = useState(false);
   const [communeName, setCommuneName] = useState<string | null>(null);
-  const [initialQuery, setInitialQuery] = useState<string | undefined>(undefined);
+  // Búsqueda pedida desde otra pantalla (p. ej. "buscar" en Tratamientos).
+  // Se escucha el store (no solo al montar) y el contador remonta el buscador
+  // para que pedir dos veces el mismo texto también funcione.
+  const [initialQuery, setInitialQuery] = useState<{ text: string; nonce: number } | undefined>(undefined);
+  const pendingQuery = useSearchQuery((s) => s.pendingQuery);
   const consumeSearchQuery = useSearchQuery((s) => s.consume);
   useEffect(() => {
+    if (!pendingQuery) return;
     const q = consumeSearchQuery();
-    if (q) setTimeout(() => setInitialQuery(q), 0);
-  }, [consumeSearchQuery]);
+    if (q) setTimeout(() => setInitialQuery((prev) => ({ text: q, nonce: (prev?.nonce ?? 0) + 1 })), 0);
+  }, [pendingQuery, consumeSearchQuery]);
 
   const coverageMapPharmacy = useMemo<NearbyPharmacy | null>(() => {
     if (!coverageMapTarget) return null;
@@ -105,9 +116,11 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
     [coverageMapPharmacy, pharmacies],
   );
   const displayedSelectedId = coverageMapPharmacy?.id ?? selectedId;
-  const displayedUserLocation = coverageMapPharmacy ? SANTIAGO_CENTER : userLocation ?? SANTIAGO_CENTER;
+  const displayedUserLocation = coverageMapPharmacy
+    ? { latitude: coverageMapPharmacy.latitude, longitude: coverageMapPharmacy.longitude }
+    : userLocation ?? SANTIAGO_CENTER;
   const activeMedication = useMemo<MedicationResult | null>(() => {
-    if (!coverageMapTarget) return selectedMedication ?? selectedFromScan;
+    if (!coverageMapTarget) return selectedMedication;
     if (!coverageMapTarget.medication) return null;
     return {
       id: coverageMapTarget.medication.medication_id,
@@ -116,7 +129,7 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
       description: null,
       presentation_unit: null,
     };
-  }, [coverageMapTarget, selectedMedication, selectedFromScan]);
+  }, [coverageMapTarget, selectedMedication]);
   const displayedStatus = coverageMapPharmacy ? 'success' : status;
   const selectedPharmacy = displayedPharmacies.find((pharmacy) => pharmacy.id === displayedSelectedId) ?? null;
 
@@ -150,9 +163,14 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
         return;
       }
 
+      const searchId = ++searchIdRef.current;
+      const isCurrent = () => searchId === searchIdRef.current;
+
       clearMapTarget();
       setErrorMessage(null);
       setCanOpenSettings(false);
+      setPharmacies([]);
+      setSelectedId(null);
       setStatus('locating');
 
       try {
@@ -163,22 +181,20 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
             if (c) {
               coordinates = { latitude: c.latitude, longitude: c.longitude };
             } else {
-              coordinates = await getCurrentCoordinates();
+              setUserLocation(null);
+              coordinates = await getCurrentCoordinates({ enableLocationServices: forceGps });
               setLocationSource('gps');
+              setCommuneName(null);
             }
           } else {
+            // No reutilizar una coordenada GPS anterior: validar y consultar la ubicación
+            // actual cada vez que se inicia una búsqueda basada en GPS.
+            setUserLocation(null);
             const consent = await hasConsent('geolocation_processing');
+            if (!isCurrent()) return;
             if (!consent) {
-              const accepted = await new Promise<boolean>((resolve) => {
-                Alert.alert(
-                  'Usar tu ubicación',
-                  'Usaremos tu ubicación actual para calcular distancias y ordenar farmacias cercanas. La ubicación se utilizará únicamente durante esta búsqueda y no se almacenará permanentemente.',
-                  [
-                    { text: 'Usar una comuna', style: 'cancel', onPress: () => resolve(false) },
-                    { text: 'Permitir ubicación', onPress: () => resolve(true) },
-                  ],
-                );
-              });
+              const accepted = await askLocationConsent();
+              if (!isCurrent()) return;
               if (!accepted) {
                 setLocationSource('commune');
                 setShowLocationPicker(true);
@@ -187,11 +203,13 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
               }
               await grantConsent('geolocation_processing');
             }
-            coordinates = await getCurrentCoordinates();
+            coordinates = await getCurrentCoordinates({ enableLocationServices: forceGps });
+            if (!isCurrent()) return;
             setLocationSource('gps');
             setCommuneName(null);
           }
         }
+        if (!isCurrent()) return;
         setUserLocation(coordinates);
 
         const effectiveRadius = radiusOverride ?? radiusM;
@@ -201,6 +219,7 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
           setRadiusM(effectiveRadius);
         }
 
+        setSearchedRadiusM(effectiveRadius);
         setStatus('searching');
         const results = await findNearbyPharmacies({
           latitude: coordinates.latitude,
@@ -209,13 +228,16 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
           ...(medicationId ? { medicationId } : {}),
         });
 
+        if (!isCurrent()) return;
         setPharmacies(results);
         setSelectedId(results[0]?.id ?? null);
         setStatus('success');
       } catch (error) {
+        if (!isCurrent()) return;
         setStatus('error');
         if (error instanceof LocationError) {
-          setCanOpenSettings(error.code === 'permission_denied');
+          setUserLocation(null);
+          setCanOpenSettings(error.code === 'permission_denied' || error.code === 'services_disabled');
           setErrorMessage(error.message);
           if (error.code === 'permission_denied' || error.code === 'services_disabled') {
             setLocationSource('commune');
@@ -231,12 +253,27 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
     [session, radiusM, communeName, locationSource, clearMapTarget],
   );
 
+  // El medicamento elegido desde el escaneo se "consume": pasa a ser el
+  // seleccionado en el mapa y se limpia del store, así un escaneo nuevo
+  // (aunque sea el mismo medicamento) siempre dispara la búsqueda.
   useEffect(() => {
-    if (selectedFromScan && processedScanRef.current !== selectedFromScan.id) {
-      processedScanRef.current = selectedFromScan.id;
-      void runSearch(selectedFromScan.id, userLocation, radiusM);
-    }
+    if (!selectedFromScan) return;
+    const medication = selectedFromScan;
+    setStoredMedication(null);
+    setTimeout(() => {
+      setSelectedMedication(medication);
+      void runSearch(medication.id);
+    }, 0);
   }, [selectedFromScan]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Invalida cualquier búsqueda en curso (al cerrar resultados o quitar el medicamento).
+  const cancelSearch = useCallback(() => {
+    searchIdRef.current += 1;
+    clearMapTarget();
+    setStatus('idle');
+    setPharmacies([]);
+    setSelectedId(null);
+  }, [clearMapTarget]);
 
   const handleSelectMedication = useCallback((medication: MedicationResult) => {
     setSelectedMedication(medication);
@@ -262,6 +299,8 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
     <View className="flex-1 bg-background" style={{ flex: 1 }}>
       <PharmacyMap
         userLocation={displayedUserLocation}
+        showUserLocation={!coverageMapTarget && locationSource === 'gps' && userLocation !== null}
+        showStockFreshness={activeMedication !== null}
         pharmacies={displayedPharmacies}
         selectedId={displayedSelectedId}
         onSelectPharmacy={setSelectedId}
@@ -276,11 +315,12 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
           <View className="w-full max-w-md">
             {session ? (
               <MedicationSearch
+                key={initialQuery?.nonce ?? 0}
                 selectedId={activeMedication?.id}
                 onSelect={handleSelectMedication}
-                locationLabel={coverageMapPharmacy ? 'Santiago' : locationSource === 'commune' ? (communeName ?? 'Elige Comuna') : 'Ubicación actual'}
+                locationLabel={coverageMapPharmacy ? coverageMapPharmacy.name : locationSource === 'commune' ? (communeName ?? 'Elige Comuna') : 'Ubicación actual'}
                 onLocationPress={!coverageMapPharmacy ? () => setShowLocationPicker(true) : undefined}
-                initialQuery={initialQuery}
+                initialQuery={initialQuery?.text}
               />
             ) : (
               <Pressable className="flex-row items-center rounded-3xl bg-surface py-3 pl-4 pr-1 shadow-md shadow-indigo-900/10">
@@ -303,12 +343,9 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
             </Text>
             <Pressable
               onPress={() => {
-                clearMapTarget();
+                cancelSearch();
                 setSelectedMedication(null);
                 setStoredMedication(null);
-                setStatus('idle');
-                setPharmacies([]);
-                setSelectedId(null);
               }}
               accessibilityRole="button"
               accessibilityLabel="Quitar medicamento"
@@ -340,7 +377,7 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
         {!session ? null : displayedStatus === 'idle' ? (
           <View style={{ alignItems: 'center' }}>
             <Pressable
-              onPress={() => void runSearch(activeMedication?.id, userLocation, radiusM)}
+              onPress={() => void runSearch(activeMedication?.id)}
               style={{ marginTop: 12, paddingHorizontal: 24, paddingVertical: 12, borderRadius: 9999, backgroundColor: colors.primary, minWidth: 220, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
               <MapPin size={16} color="#FFFFFF" strokeWidth={2.4} />
               <Text style={{ marginLeft: 8, color: '#FFFFFF', fontWeight: '600', fontSize: 14 }}>
@@ -363,7 +400,7 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
             <Text className="mt-1 font-plus-medium text-[13px] text-text-secondary">{errorMessage}</Text>
             <View className="mt-3 flex-row gap-2">
               <Pressable
-                onPress={() => void runSearch(activeMedication?.id, userLocation, radiusM)}
+                onPress={() => void runSearch(activeMedication?.id)}
                 className="flex-1 flex-row items-center justify-center rounded-full bg-primary py-3">
                 <RefreshCw size={16} color="#FFFFFF" strokeWidth={2.4} />
                 <Text className="ml-2 font-plus-semibold text-[14px] text-white">Reintentar</Text>
@@ -383,12 +420,21 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
               No encontramos farmacias cercanas
             </Text>
             <Text className="mt-1 font-plus-medium text-[13px] text-text-secondary">
-              No hay farmacias registradas.
+              {activeMedication
+                ? `Ninguna farmacia a menos de ${searchedRadiusM / 1000} km tiene ${activeMedication.name} con stock actualizado en las últimas 12 horas.`
+                : `No hay farmacias registradas a menos de ${searchedRadiusM / 1000} km.`}
             </Text>
-            <SearchButton
-              label="Buscar de nuevo"
-              onPress={() => void runSearch(activeMedication?.id ?? null, userLocation, radiusM)}
-            />
+            {searchedRadiusM < EXPANDED_RADIUS_M ? (
+              <SearchButton
+                label={`Ampliar a ${EXPANDED_RADIUS_M / 1000} km`}
+                onPress={() => void runSearch(activeMedication?.id ?? null, userLocation, EXPANDED_RADIUS_M)}
+              />
+            ) : (
+              <SearchButton
+                label="Buscar de nuevo"
+                onPress={() => void runSearch(activeMedication?.id ?? null)}
+              />
+            )}
           </>
         ) : (
           <>
@@ -411,12 +457,7 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
                 </View>
               </View>
               <Pressable
-                onPress={() => {
-                  clearMapTarget();
-                  setStatus('idle');
-                  setPharmacies([]);
-                  setSelectedId(null);
-                }}
+                onPress={cancelSearch}
                 accessibilityRole="button"
                 accessibilityLabel="Cerrar"
                 hitSlop={8}
@@ -442,6 +483,13 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
                 {activeMedication && selectedPharmacy && selectedPharmacy.price != null ? (
                   <Text className="mt-2 font-plus-bold text-[15px] text-primary">
                     ${selectedPharmacy.price.toLocaleString('es-CL')}
+                  </Text>
+                ) : null}
+                {activeMedication && selectedPharmacy ? (
+                  <Text
+                    className="mt-0.5 font-plus-medium text-[11px]"
+                    style={{ color: isStockFresh(selectedPharmacy.lastSyncedAt) ? colors.textSecondary : '#B7791F' }}>
+                    Stock actualizado: {formatLastSynced(selectedPharmacy.lastSyncedAt)}. Confirma con la farmacia antes de ir.
                   </Text>
                 ) : null}
           </>
@@ -495,6 +543,29 @@ export function MapScreen({ onNavigate }: { onNavigate?: (href: string) => void 
       <BottomDock />
     </View>
   );
+}
+
+const EXPANDED_RADIUS_M = 10_000;
+
+// Alert con botones no funciona en react-native-web: allí usamos window.confirm.
+function askLocationConsent(): Promise<boolean> {
+  const title = 'Usar tu ubicación';
+  const message =
+    'Usaremos tu ubicación actual para calcular distancias y ordenar farmacias cercanas. La ubicación se utilizará únicamente durante esta búsqueda y no se almacenará permanentemente.';
+  if (Platform.OS === 'web') {
+    return Promise.resolve(typeof window !== 'undefined' && window.confirm(`${title}\n\n${message}`));
+  }
+  return new Promise<boolean>((resolve) => {
+    Alert.alert(
+      title,
+      message,
+      [
+        { text: 'Usar una comuna', style: 'cancel', onPress: () => resolve(false) },
+        { text: 'Permitir ubicación', onPress: () => resolve(true) },
+      ],
+      { cancelable: true, onDismiss: () => resolve(false) },
+    );
+  });
 }
 
 function SearchButton({ label, onPress }: { label: string; onPress: () => void }) {

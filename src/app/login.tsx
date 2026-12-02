@@ -67,7 +67,11 @@ export default function LoginScreen() {
         const result = await signUp({ email: email.trim(), password });
         if (result.session) await signOut();
         setMode('login');
-        setInfo('Cuenta creada con éxito. Ahora puedes loguearte con tu nueva cuenta.');
+        setInfo(
+          result.session
+            ? 'Cuenta creada con éxito. Ahora puedes iniciar sesión con tu nueva cuenta.'
+            : 'Cuenta creada. Te enviamos un correo para confirmarla; luego podrás iniciar sesión.',
+        );
         setPassword('');
         setConfirmPassword('');
         setShowPassword(false);
@@ -94,7 +98,7 @@ export default function LoginScreen() {
     setBusy(true);
     try {
       await resetPassword(email.trim());
-      setInfo('Te enviamos un enlace para restablecer tu contraseña.');
+      setInfo('Si el correo está registrado, te enviamos un enlace para restablecer tu contraseña.');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No pudimos enviar el enlace.');
     } finally {

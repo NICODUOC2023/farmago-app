@@ -11,6 +11,10 @@ import type { NearbyPharmacy } from '@/services/pharmacies';
 type Props = {
   /** Ubicación actual del usuario (solo en memoria, nunca persistida). */
   userLocation: Coordinates;
+  /** Muestra el punto azul solo cuando se obtuvo una ubicación GPS válida. */
+  showUserLocation?: boolean;
+  /** Marca pins con stock desactualizado; solo tiene sentido con un medicamento elegido. */
+  showStockFreshness?: boolean;
   pharmacies: NearbyPharmacy[];
   selectedId?: string | null;
   onSelectPharmacy?: (id: string) => void;
@@ -23,7 +27,7 @@ function regionFor(coordinates: Coordinates): Region {
   return { ...coordinates, ...INITIAL_DELTA };
 }
 
-export function PharmacyMap({ userLocation, pharmacies, selectedId, onSelectPharmacy }: Props) {
+export function PharmacyMap({ userLocation, showUserLocation = false, showStockFreshness = false, pharmacies, selectedId, onSelectPharmacy }: Props) {
   const mapRef = useRef<MapView>(null);
   const pharmacyIds = pharmacies.map((pharmacy) => pharmacy.id).join(',');
 
@@ -79,7 +83,7 @@ export function PharmacyMap({ userLocation, pharmacies, selectedId, onSelectPhar
         style={styles.map}
         provider={provider}
         customMapStyle={PASTEL_MAP_STYLE}
-        showsUserLocation
+        showsUserLocation={showUserLocation}
         showsMyLocationButton={false}
         toolbarEnabled={false}
         initialRegion={regionFor(userLocation)}>
@@ -92,7 +96,7 @@ export function PharmacyMap({ userLocation, pharmacies, selectedId, onSelectPhar
             title={pharmacy.name}
             description={pharmacy.address ?? undefined}
             onPress={() => onSelectPharmacy?.(pharmacy.id)}>
-            <MapMarkerPin active={pharmacy.id === selectedId} stale={!isStockFresh(pharmacy.lastSyncedAt)} />
+            <MapMarkerPin active={pharmacy.id === selectedId} stale={showStockFreshness && !isStockFresh(pharmacy.lastSyncedAt)} />
           </Marker>
         ))}
       </MapView>

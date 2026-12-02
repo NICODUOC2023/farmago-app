@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, View } from 'react-native';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Plus, Sparkles } from 'lucide-react-native';
 
@@ -11,7 +11,8 @@ import { ScreenHeader } from '@/components/ui/ScreenHeader';
 import { buildWeekDays } from '@/data/mock';
 import { loadRecentSearches, type RecentSearch } from '@/services/recentSearches';
 import { usePaywall } from '@/store/paywall';
-import { useTreatments } from '@/store/treatments';
+import { groupsForDay, useTreatments } from '@/store/treatments';
+import { localDateKey } from '@/utils/tratamiento';
 
 type Variant = 'historial' | 'tratamiento';
 
@@ -23,7 +24,10 @@ export function RecordsScreen({ variant }: Props) {
   const router = useRouter();
   const [selectedDate, setSelectedDate] = useState(() => buildWeekDays()[0].date);
   const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
-  const groups = useTreatments((s) => s.groups);
+  const storedGroups = useTreatments((s) => s.groups);
+  const intakes = useTreatments((s) => s.intakes);
+  // `taken` de cada item = tomas registradas HOY (se reinicia cada día).
+  const groups = useMemo(() => groupsForDay(storedGroups, intakes), [storedGroups, intakes]);
   useEffect(() => {
     void loadRecentSearches().then(setRecentSearches).catch(() => setRecentSearches([]));
   }, []);
@@ -34,6 +38,13 @@ export function RecordsScreen({ variant }: Props) {
   const openPaywall = usePaywall((s) => s.openPaywall);
 
   const handleDeleteGroup = (groupId: string) => {
+    // Alert con botones no funciona en react-native-web.
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm('¿Seguro que quieres eliminar este tratamiento y sus tomas?')) {
+        removeGroup(groupId);
+      }
+      return;
+    }
     Alert.alert(
       'Eliminar tratamiento',
       '¿Seguro que quieres eliminar este tratamiento y sus tomas?',
@@ -59,19 +70,20 @@ export function RecordsScreen({ variant }: Props) {
     })),
     ...groups
       .filter((g) => g.source === 'escaneado')
+      .filter((g) => g.createdAt)
       .map((g) => ({
         id: `tr-${g.id}`,
         type: 'scan' as const,
         title: g.title,
-        date: localDateKey(new Date()),
-        time: '',
+        date: localDateKey(new Date(g.createdAt as string)),
+        time: localTime(g.createdAt as string),
       })),
   ];
   const visibleHistoryItems = historialItems.filter((item) => item.date === selectedDate);
 
   return (
     <View className="flex-1 bg-background">
-      <ScreenHeader title={isHistorial ? 'Historial de recetas' : 'Tratamientos'} />
+      <ScreenHeader title={isHistorial ? 'Historial de recetas' : 'Tratamientos'} showAccount />
 
       {isHistorial ? <DateStrip selected={selectedDate} onSelect={setSelectedDate} /> : null}
 
@@ -143,10 +155,6 @@ export function RecordsScreen({ variant }: Props) {
       <BottomDock active={isHistorial ? 'historial' : 'tratamiento'} />
     </View>
   );
-}
-
-function localDateKey(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
 function localTime(value: string): string {

@@ -36,6 +36,10 @@ export type TratamientoGroup = {
   medico: string | null;
   institucion: string | null;
   notas: string;
+  /** ISO de creación; se usa para ubicar el escaneo en el historial. */
+  createdAt?: string;
+  /** true si el grupo existe en Supabase (id = uuid real). */
+  synced?: boolean;
   items: TratamientoItem[];
 };
 
